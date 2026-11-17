@@ -1,3 +1,4 @@
+const { isCalendarTaskDue } = require('./taskSchedule.js');
 const path = require('path');
 const crypto = require('crypto');
 const {
@@ -17,6 +18,7 @@ const {
   updateConfig,
   saveSetting,
   updateConfigWithoutFeatures,
+  recordTaskSchedulerRuns,
   checkConfig,
   getUser,
   copyText,
@@ -1153,10 +1155,7 @@ function getDueTaskRunSlotKey(taskId, task, now, nowDate) {
     return shouldTrigger && isTaskSchedulerWithinIntervalRanges(task, nowDate) ? slotKey : null;
   }
 
-  if (task.triggerType === 'daily' && task.dailyTime) {
-    const parsed = parseTaskSchedulerTime(task.dailyTime);
-    return parsed && currentH === parsed.hours && currentM === parsed.minutes ? slotKey : null;
-  }
+  if (task.triggerType === 'daily') return isCalendarTaskDue(task, nowDate) ? slotKey : null;
 
   if (task.triggerType === 'weekly' && task.weeklyTime && Array.isArray(task.weeklyDays)) {
     const parsed = parseTaskSchedulerTime(task.weeklyTime);
@@ -1164,12 +1163,7 @@ function getDueTaskRunSlotKey(taskId, task, now, nowDate) {
     return parsed && task.weeklyDays.includes(currentDay) && currentH === parsed.hours && currentM === parsed.minutes ? slotKey : null;
   }
 
-  if (task.triggerType === 'monthly' && task.monthlyTime) {
-    const parsed = parseTaskSchedulerTime(task.monthlyTime);
-    const currentMonthDay = nowDate.getDate();
-    const validDays = Array.isArray(task.monthlyDays) ? task.monthlyDays : [];
-    return parsed && validDays.includes(currentMonthDay) && currentH === parsed.hours && currentM === parsed.minutes ? slotKey : null;
-  }
+  if (task.triggerType === 'monthly') return isCalendarTaskDue(task, nowDate) ? slotKey : null;
 
   if (task.triggerType === 'single' && task.singleDate && task.singleTime) {
     const parsed = parseTaskSchedulerTime(task.singleTime);
@@ -1280,6 +1274,7 @@ async function checkScheduledTasks() {
     const configResult = await getConfig();
     const tasks = configResult?.config?.tasks || {};
     let needsUpdate = false;
+    const receiptUpdates = new Map();
 
     for (const taskId in tasks) {
       const task = tasks[taskId];
@@ -1299,19 +1294,21 @@ async function checkScheduledTasks() {
         }
 
         const completedAt = Date.now();
-        task.lastRunTime = completedAt;
+        task.lastRunTime = now;
         task.lastRunSlotKey = slotKey;
         if (task.triggerType === 'single') {
           setCurrentTaskDeviceEnabled(task, false);
         }
+        receiptUpdates.set(taskId, {lastRunTime: now, lastRunSlotKey: slotKey, single: task.triggerType === 'single', singleDate: task.singleDate, singleTime: task.singleTime});
         processedTaskRunSlots.set(slotKey, completedAt);
         needsUpdate = true;
       } catch (error) {
         if (error?.message === 'task_receipt_timeout') {
-          task.lastRunTime = Date.now();
+          task.lastRunTime = now;
           task.lastRunSlotKey = slotKey;
           processedTaskRunSlots.set(slotKey, task.lastRunTime);
           if (task.triggerType === 'single') setCurrentTaskDeviceEnabled(task, false);
+          receiptUpdates.set(taskId, {lastRunTime: task.lastRunTime, lastRunSlotKey: slotKey, single: task.triggerType === 'single', singleDate: task.singleDate, singleTime: task.singleTime});
           needsUpdate = true;
         }
         console.error(`[Task Scheduler] failed to run task ${taskId}:`, error);
@@ -1319,7 +1316,7 @@ async function checkScheduledTasks() {
     }
 
     if (needsUpdate) {
-      await updateConfigWithoutFeatures(configResult);
+      await recordTaskSchedulerRuns([...receiptUpdates]);
     }
   } catch (e) {
     console.error("Task Scheduler Error:", e);

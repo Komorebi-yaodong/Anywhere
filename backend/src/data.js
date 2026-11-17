@@ -2046,21 +2046,49 @@ async function removeTaskAppliedDeviceForCurrentConfig(taskId = '', device = {})
 }
 
 
-async function addTaskHistory(taskId, logEntry) {
-  let doc = await utools.db.promises.get("tasks");
-  if (doc && doc.data && doc.data[taskId]) {
-    if (!doc.data[taskId].history) doc.data[taskId].history = [];
-    doc.data[taskId].history.unshift(logEntry);
-    if (doc.data[taskId].history.length > 50) {
-        doc.data[taskId].history = doc.data[taskId].history.slice(0, 50);
+async function recordTaskSchedulerRuns(updates = []) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const existing = await utools.db.promises.get('tasks')
+    if (!existing) return {success: true, skipped: true}
+    const tasks = JSON.parse(JSON.stringify(existing.data || {}))
+    for (const [id, update] of updates) {
+      const task = tasks[id]
+      if (!task || typeof task !== 'object') continue
+      task.lastRunTime = update.lastRunTime
+      task.lastRunSlotKey = update.lastRunSlotKey
+      if (update.single && task.triggerType === 'single' && task.singleDate === update.singleDate && task.singleTime === update.singleTime) setCurrentTaskDeviceEnabled(task, false)
     }
-    const result = await utools.db.promises.put({ _id: "tasks", data: doc.data, _rev: doc._rev });
-
-    if (result.ok) {
-      const fullConfig = await getConfig();
-      broadcastEvent('config-updated', fullConfig.config);
+    reconcileTaskDeviceStates(tasks)
+    const stored = serializeTasksForSharedStorage(tasks)
+    if (JSON.stringify(existing.data) === JSON.stringify(stored)) return {success: true, skipped: true}
+    const result = await utools.db.promises.put({...existing, data: stored})
+    if (result?.ok) {
+      broadcastEvent('config-updated', (await getConfig()).config)
+      return {success: true}
     }
+    if (result?.name !== 'conflict' && result?.error !== 'conflict') throw new Error('task_scheduler_receipt_save_failed')
   }
+  throw new Error('task_scheduler_receipt_conflict')
+}
+
+async function addTaskHistory(taskId, logEntry) {
+  if (typeof taskId !== 'string' || !taskId.trim()) throw new Error('task_id_required')
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const existing = await utools.db.promises.get('tasks')
+    const tasks = JSON.parse(JSON.stringify(existing?.data || {}))
+    const task = tasks[taskId]
+    if (!task || typeof task !== 'object') throw new Error('task_not_found')
+    const history = Array.isArray(task.history) ? task.history : []
+    if (logEntry?.requestId && history.some(entry => entry.requestId === logEntry.requestId)) return {success: true, duplicate: true}
+    task.history = [JSON.parse(JSON.stringify(logEntry)), ...history].slice(0, 50)
+    const result = await utools.db.promises.put({...existing, data: tasks})
+    if (result?.ok) {
+      broadcastEvent('config-updated', (await getConfig()).config)
+      return {success: true, historyCount: task.history.length}
+    }
+    if (result?.name !== 'conflict' && result?.error !== 'conflict') throw new Error('task_history_save_failed')
+  }
+  throw new Error('task_history_conflict')
 }
 
 // --- 处理记忆(Memory MCP)的导出与导入 ---
@@ -2122,6 +2150,7 @@ module.exports = {
   cacheBackgroundImage,
   broadcastEvent,
   addTaskHistory,
+  recordTaskSchedulerRuns,
   exportMemoryData,
   importMemoryData,
   isValidProviderModelKey,
