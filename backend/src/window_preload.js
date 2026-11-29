@@ -246,6 +246,10 @@ window.api = {
     },
     copyText,
     handleFilePath,
+    getDroppedFilePath: file => {
+        // New hosts expose native File paths through webUtils; old hosts use File.path.
+        try { return require('electron').webUtils?.getPathForFile(file) || ''; } catch { return ''; }
+    },
     sendfileDirect,
     saveFile,
     renameLocalFile,

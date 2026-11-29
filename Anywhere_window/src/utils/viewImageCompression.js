@@ -191,3 +191,30 @@ export async function prepareViewImagePayload(result, signal) {
     }
   }
 }
+
+// Optimize in order and keep one bounded media payload per tool call. A bad image
+// does not discard its siblings; cancellation still discards the entire message.
+export async function prepareViewImageBatch(result, signal) {
+  if (result?.__anywhereToolResult !== 'image') return null
+  if (!Array.isArray(result.images)) {
+    const image = await prepareViewImagePayload(result, signal)
+    return { images: [image], displayText: image.displayText }
+  }
+  if (result.images.length > 10) throw new Error('Invalid view_image batch.')
+  const images = []
+  const notes = Array.isArray(result.failures) ? [...result.failures] : []
+  for (const entry of result.images) {
+    throwIfAborted(signal)
+    try {
+      const image = await prepareViewImagePayload(entry, signal)
+      if (!image) throw new Error('Invalid view_image payload.')
+      images.push(image)
+      notes.push(`[${entry.index}] ${image.displayText}`)
+    } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError') throw error
+      notes.push(`[${entry?.index ?? '?'}] ${error.message}`)
+    }
+  }
+  throwIfAborted(signal)
+  return { images, displayText: [`Viewed ${images.length}/${result.total} images.`, ...notes].join('\n') }
+}

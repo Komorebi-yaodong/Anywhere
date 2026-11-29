@@ -1089,14 +1089,15 @@ const BUILTIN_TOOLS = {
         },
         {
             name: "view_image",
-            description: "View an image from a local file or an http(s) URL when visual inspection is needed. Supports PNG, JPEG, WebP, and GIF. Do not use read_file for images.",
+            description: "View 1–10 local images or HTTP(S) image URLs in one message. Use file_paths for one or more images (PNG, JPEG, WebP, GIF). Legacy file_path is also accepted; do not pass both. Do not use read_file for images.",
             inputSchema: {
                 type: "object",
                 properties: {
-                    file_path: { type: "string", description: "Absolute path to a local image file, or an http(s) URL to download one. PNG, JPEG, WebP, or GIF." },
-                    detail: { type: "string", enum: ["high", "original"], description: "Optional image detail hint. Defaults to high." }
+                    file_paths: { type: "array", minItems: 1, maxItems: 10, items: { type: "string", minLength: 1 }, description: "Image paths or URLs in display order." },
+                    file_path: { type: "string", description: "Legacy single image path or URL." },
+                    detail: { type: "string", enum: ["high", "original"], description: "Optional detail hint for all images. Defaults to high." }
                 },
-                required: ["file_path"]
+                oneOf: [{ required: ["file_paths"] }, { required: ["file_path"] }]
             }
         },
         {
@@ -2496,58 +2497,94 @@ ${contextBlock}
     },
 
     // 3. View Image
-    view_image: async ({ file_path, detail } = {}, context, signal) => {
-        try {
-            if (!file_path || typeof file_path !== 'string') return 'Error: file_path is required.';
-            const requestedPath = file_path.trim();
-            if (!requestedPath) return 'Error: file_path is required.';
-            if (detail !== undefined && !['high', 'original'].includes(detail)) {
-                return "Error: view_image.detail only supports 'high' or 'original'.";
-            }
-            // Reject unsupported schemes instead of letting them become a relative filesystem path.
-            if (!isHttpImageUrl(requestedPath) && hasUrlScheme(requestedPath)) {
-                return 'Error: view_image accepts a local absolute path or an http(s) URL only.';
-            }
-            if (isHttpImageUrl(requestedPath)) {
+    view_image: async ({ file_path, file_paths, detail } = {}, context, signal) => {
+        if (detail !== undefined && !['high', 'original'].includes(detail)) {
+            return "Error: view_image.detail only supports 'high' or 'original'.";
+        }
+        const batch = file_paths !== undefined;
+        if (batch && file_path !== undefined) return 'Error: pass file_paths or file_path, not both.';
+        if (!batch && (typeof file_path !== 'string' || !file_path.trim())) return 'Error: file_path is required.';
+        const paths = batch ? file_paths : [file_path];
+        if (!Array.isArray(paths) || paths.length < 1 || paths.length > 10 ||
+            paths.some(value => typeof value !== 'string' || !value.trim())) {
+            return 'Error: view_image requires 1–10 non-empty image paths or URLs.';
+        }
+        const readOne = async (requestedPath, maxBytes) => {
+            try {
                 if (signal?.aborted) throw Object.assign(new Error('Operation aborted by user.'), { name: 'AbortError' });
-                const fetchImpl = typeof fetch === 'function' ? fetch : null;
-                const bytes = await readRemoteImageBytes(requestedPath, { signal, fetchImpl });
+                // Reject unsupported schemes instead of letting them become a relative filesystem path.
+                if (!isHttpImageUrl(requestedPath) && hasUrlScheme(requestedPath)) {
+                    return 'Error: view_image accepts a local absolute path or an http(s) URL only.';
+                }
+                if (isHttpImageUrl(requestedPath)) {
+                    const fetchImpl = typeof fetch === 'function' ? fetch : null;
+                    const bytes = await readRemoteImageBytes(requestedPath, { signal, fetchImpl, maxBytes });
+                    const image = inspectViewableImage(bytes);
+                    if (!image || !image.width || !image.height) return `Error: Unsupported or invalid image data. ${VIEW_IMAGE_FORMAT_HINT}`;
+                    if (image.width * image.height > MAX_VIEW_IMAGE_PIXELS) return `Error: Image dimensions exceed the ${MAX_VIEW_IMAGE_PIXELS / 1000000}MP visual inspection limit.`;
+                    const fileName = describeRemoteImageName(requestedPath);
+                    const displayText = `Remote image loaded for visual inspection: ${fileName} (${image.format}, ${image.width}×${image.height}, ${(bytes.length / 1024 / 1024).toFixed(2)} MB).`;
+                    return {
+                        __anywhereToolResult: 'image',
+                        image: { encodedBytes: bytes.toString('base64'), mimeType: image.mimeType, detail: detail || 'high' },
+                        display: { text: displayText, fileName, format: image.format, width: image.width, height: image.height, bytes: bytes.length }
+                    };
+                }
+                const safePath = resolvePath(requestedPath);
+                if (!isPathSafe(safePath)) return `[Security Block] Access to sensitive system file '${path.basename(safePath)}' is restricted.`;
+                const stats = await fs.promises.stat(safePath);
+                if (!stats.isFile()) return `Error: Image path is not a file: ${safePath}`;
+                if (stats.size > maxBytes) throw imageTooLargeError(maxBytes);
+                if (signal?.aborted) throw Object.assign(new Error('Operation aborted by user.'), { name: 'AbortError' });
+                const bytes = await fs.promises.readFile(safePath, signal ? { signal } : undefined);
+                if (bytes.length > maxBytes) throw imageTooLargeError(maxBytes);
                 const image = inspectViewableImage(bytes);
                 if (!image || !image.width || !image.height) return `Error: Unsupported or invalid image data. ${VIEW_IMAGE_FORMAT_HINT}`;
                 if (image.width * image.height > MAX_VIEW_IMAGE_PIXELS) return `Error: Image dimensions exceed the ${MAX_VIEW_IMAGE_PIXELS / 1000000}MP visual inspection limit.`;
-                const fileName = describeRemoteImageName(requestedPath);
-                const displayText = `Remote image loaded for visual inspection: ${fileName} (${image.format}, ${image.width}×${image.height}, ${(bytes.length / 1024 / 1024).toFixed(2)} MB).`;
+                const displayText = `Local image loaded for visual inspection: ${path.basename(safePath)} (${image.format}, ${image.width}×${image.height}, ${(stats.size / 1024 / 1024).toFixed(2)} MB).`;
                 return {
                     __anywhereToolResult: 'image',
+                    // Do not use dataUrl/base64 field names here: desktop IPC treats them as File-like
+                    // values. The window rebuilds the data URL in the durable view_image chat message.
                     image: { encodedBytes: bytes.toString('base64'), mimeType: image.mimeType, detail: detail || 'high' },
-                    display: { text: displayText, fileName, format: image.format, width: image.width, height: image.height, bytes: bytes.length }
+                    display: { text: displayText, fileName: path.basename(safePath), format: image.format, width: image.width, height: image.height, bytes: bytes.length }
                 };
+            } catch (error) {
+                if (signal?.aborted || error?.name === 'AbortError') {
+                    throw Object.assign(new Error('Operation aborted by user.'), { name: 'AbortError' });
+                }
+                return `Error viewing image: ${error.message}`;
             }
-            const safePath = resolvePath(requestedPath);
-            if (!isPathSafe(safePath)) return `[Security Block] Access to sensitive system file '${path.basename(safePath)}' is restricted.`;
-            const stats = await fs.promises.stat(safePath);
-            if (!stats.isFile()) return `Error: Image path is not a file: ${safePath}`;
-            if (stats.size > MAX_VIEW_IMAGE_BYTES) return `Error: Image is too large for visual inspection (>${MAX_VIEW_IMAGE_BYTES / 1024 / 1024}MB).`;
-            if (signal?.aborted) throw Object.assign(new Error('Operation aborted by user.'), { name: 'AbortError' });
-            const bytes = await fs.promises.readFile(safePath, signal ? { signal } : undefined);
-            if (bytes.length > MAX_VIEW_IMAGE_BYTES) throw imageTooLargeError(MAX_VIEW_IMAGE_BYTES);
-            const image = inspectViewableImage(bytes);
-            if (!image || !image.width || !image.height) return `Error: Unsupported or invalid image data. ${VIEW_IMAGE_FORMAT_HINT}`;
-            if (image.width * image.height > MAX_VIEW_IMAGE_PIXELS) return `Error: Image dimensions exceed the ${MAX_VIEW_IMAGE_PIXELS / 1000000}MP visual inspection limit.`;
-            const displayText = `Local image loaded for visual inspection: ${path.basename(safePath)} (${image.format}, ${image.width}×${image.height}, ${(stats.size / 1024 / 1024).toFixed(2)} MB).`;
-            return {
-                __anywhereToolResult: 'image',
-                // Do not use dataUrl/base64 field names here: desktop IPC treats them as File-like
-                // values. The window rebuilds the data URL in the durable view_image chat message.
-                image: { encodedBytes: bytes.toString('base64'), mimeType: image.mimeType, detail: detail || 'high' },
-                display: { text: displayText, fileName: path.basename(safePath), format: image.format, width: image.width, height: image.height, bytes: stats.size }
-            };
-        } catch (error) {
-            if (error?.name === 'AbortError') throw error;
-            return `Error viewing image: ${error.message}`;
-        }
-    },
+        };
+        if (!batch) return readOne(file_path.trim(), MAX_VIEW_IMAGE_BYTES);
 
+        const images = [];
+        const failures = [];
+        // Keep the complete IPC envelope bounded while retaining the legacy 20 MiB per image.
+        let remaining = MAX_VIEW_IMAGE_BYTES * 2;
+        for (const [index, source] of paths.entries()) {
+            if (signal?.aborted) throw Object.assign(new Error('Operation aborted by user.'), { name: 'AbortError' });
+            const requestedPath = source.trim();
+            const result = remaining > 0
+                ? await readOne(requestedPath, Math.min(MAX_VIEW_IMAGE_BYTES, remaining))
+                : 'Error: the 40 MiB batch limit was reached.';
+            if (signal?.aborted) throw Object.assign(new Error('Operation aborted by user.'), { name: 'AbortError' });
+            if (typeof result === 'string') {
+                const remote = isHttpImageUrl(requestedPath);
+                const label = remote ? describeRemoteImageName(requestedPath) : hasUrlScheme(requestedPath) ? 'unsupported URL' : path.basename(requestedPath);
+                const name = label.replace(/[\r\n]/g, ' ').slice(0, 240);
+                // Do not copy signed HTTP(S) query strings into tool results.
+                const reason = remote && result.startsWith('Error viewing image:') ? 'Remote image could not be read.' : result;
+                failures.push(`[${index + 1}] ${name}: ${reason}`);
+            } else {
+                remaining -= result.display.bytes;
+                images.push({ ...result, index: index + 1 });
+            }
+        }
+        const text = [`Loaded ${images.length}/${paths.length} images for visual inspection.`, ...failures].join('\n');
+        if (!images.length) return `Error: ${text}`;
+        return { __anywhereToolResult: 'image', images, failures, total: paths.length, display: { text } };
+    },
 
     view_pdf: async ({ file_path } = {}, context, signal) => {
         try {

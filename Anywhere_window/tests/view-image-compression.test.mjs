@@ -81,7 +81,8 @@ function setup({
     source.replaceAll('export async function', 'async function') + '\nprepareViewImagePayload',
     context
   )
-  return { prepare, calls, canvases, images, load: () => load(), listeners }
+  const prepareBatch = vm.runInContext('prepareViewImageBatch', context)
+  return { prepare, prepareBatch, calls, canvases, images, load: () => load(), listeners }
 }
 const result = (mimeType = 'image/png', size = 100, detail = 'high') => ({
   __anywhereToolResult: 'image',
@@ -160,7 +161,18 @@ state = setup({ abortDuringEncoding: controller })
 await assert.rejects(state.prepare(result(), controller.signal), { name: 'AbortError' })
 assert.equal(state.calls.length, 1)
 clean(state)
-assert.match(app, /const getViewImagePayload = prepareViewImagePayload;/)
+state = setup()
+const batch = await state.prepareBatch({
+  __anywhereToolResult: 'image', total: 3, failures: [],
+  images: [{...result(), index: 1}, {...result('image/svg+xml'), index: 2}, {...result('image/jpeg', 100, 'original'), index: 3}]
+})
+assert.deepEqual(Array.from(batch.images, image => image.detail), ['high', 'original'])
+assert.match(batch.displayText, /Viewed 2\/3 images/)
+assert.match(batch.displayText, /\[2\].*Invalid view_image payload/)
+clean(state)
+assert.match(app, /const getViewImagePayload = prepareViewImageBatch;/)
+assert.match(app, /\.\.\.payload.images.map\(image => \({ type: 'image_url'/)
+assert.equal(app.match(/toolMediaMessagesByToolCallId\.set\(toolCall.id, createViewImageMessage\(/g)?.length, 1)
 assert.match(
   app,
   /const imagePayload = await getViewImagePayload\(result,[^\n]*\);\s*throwIfTurnAborted\(\);/

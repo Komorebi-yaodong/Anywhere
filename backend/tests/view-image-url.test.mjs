@@ -225,6 +225,27 @@ try {
   )
   await fsp.rm(dir, { recursive: true, force: true })
 
+  const beforeRejectedBatches = fetchCalls
+  for (const file_paths of [[], Array(11).fill(`${origin}/photo.png`), [null], ['  ']]) {
+    assert.match(await viewImage({ file_paths }), /1–10/)
+  }
+  assert.match(await viewImage({ file_path: `${origin}/photo.png`, file_paths: [`${origin}/photo.png`] }), /not both/)
+  assert.equal(fetchCalls, beforeRejectedBatches)
+  const batch = await viewImage({ file_paths: [
+    `${origin}/photo.png`, `${origin}/missing.png?token=synthetic-secret`, `${origin}/download`
+  ], detail: 'original' })
+  assert.equal(batch.__anywhereToolResult, 'image')
+  assert.equal(batch.total, 3)
+  assert.deepEqual(Array.from(batch.images, item => item.index), [1, 3])
+  assert.ok(batch.images.every(item => item.image.detail === 'original'))
+  assert.match(batch.display.text, /2\/3 images/)
+  assert.match(batch.failures[0], /\[2\] missing\.png/)
+  assert.doesNotMatch(JSON.stringify(batch), /synthetic-secret/)
+  const maximum = await viewImage({ file_paths: Array(10).fill(`${origin}/photo.png`) })
+  assert.equal(maximum.images.length, 10)
+  assert.match(await viewImage({ file_paths: [`${origin}/missing.png`] }), /^Error: Loaded 0\/1/)
+  await assert.rejects(() => viewImage({ file_paths: [`${origin}/photo.png`] }, controller.signal), {name: 'AbortError'})
+
   // A chunked body without Content-Length is still read through the stream path and inspected.
   const streamed = await viewImage({ file_path: `${origin}/huge-stream.png` })
   assert.match(streamed, /Unsupported or invalid image data/)
