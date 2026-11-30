@@ -54,7 +54,7 @@ try {
   const updates = []
   const data = { getConfig: async () => ({ config: {} }), resolveDefaultAssistantModel: () => 'provider|model' }
   const context = vm.createContext({
-    ...data, require: name => name === './data.js' ? data : { invokeMcpTool: async () => { throw new Error('must not execute tools on request failure') } },
+    ...data, require: name => name === './data.js' ? data : { resolveSubAgentTool: () => null, invokeMcpTool: async () => { throw new Error('must not execute tools on request failure') } },
     resolveProviderConfigByModel: () => ({ baseUrl: 'https://synthetic.invalid', apiKey: 'sk-test-secret', modelName: 'model' }),
     createChatCompletion: async () => { throw Object.assign(new Error('synthetic 429 sk-test-secret'), { status: 429 }) },
     formatSubAgentError, requestSubAgentCompletion,

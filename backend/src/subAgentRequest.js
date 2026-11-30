@@ -8,6 +8,7 @@ function formatSubAgentError(error, apiKey = '') {
   let message = String(error?.message || (typeof error === 'string' ? error : 'No error detail available'))
   for (const secret of String(apiKey).split(/[\s,]+/).filter(Boolean)) message = message.split(secret).join('[REDACTED]')
   message = message.replace(/Bearer\s+[^\s"',;]+/gi, 'Bearer [REDACTED]').replace(/sk-[\w-]+/g, '[REDACTED]')
+  message = message.replace(/data:image\/[\w.+-]+;base64,[A-Za-z0-9+/=]+/gi, '[IMAGE DATA REDACTED]')
   return `${Number.isFinite(status) && status >= 100 ? `HTTP ${status} / ` : ''}${category} (${code}): ${message.slice(0, 1000)}`
 }
 
@@ -49,4 +50,25 @@ async function requestSubAgentCompletion(request, params, log, { progressMs = 15
   }
 }
 
-module.exports = { formatSubAgentError, requestSubAgentCompletion };
+
+// Headless workers use the already inspected native payload, not nativeImage/Canvas.
+// Keep attachments structured so provider adapters never receive image bytes as text.
+function buildSubAgentImageMessage(result, toolCallId) {
+  const entries = Array.isArray(result?.images) ? result.images : [result]
+  if (entries.length > 10) return null
+  const content = [{ type: 'text', text: `Images from view_image tool call ${toolCallId}, in successful input order:` }]
+  const maxImageBytes = 20 * 1024 * 1024
+  let remaining = 2 * maxImageBytes
+  for (const entry of entries) {
+    const { encodedBytes, mimeType, detail } = entry?.image || {}
+    if (entry?.__anywhereToolResult !== 'image' || !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mimeType)) continue
+    if (typeof encodedBytes !== 'string' || !encodedBytes.length || encodedBytes.length % 4 !== 0 || encodedBytes.length > Math.ceil(maxImageBytes / 3) * 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encodedBytes)) continue
+    const bytes = (encodedBytes.length * 3) / 4 - (encodedBytes.endsWith('==') ? 2 : encodedBytes.endsWith('=') ? 1 : 0)
+    if (bytes > maxImageBytes || bytes > remaining) continue
+    remaining -= bytes
+    content.push({ type: 'image_url', image_url: { url: `data:${mimeType};base64,${encodedBytes}`, detail: detail === 'original' ? 'original' : 'high' } })
+  }
+  return content.length > 1 ? { role: 'user', content } : null
+}
+
+module.exports = { formatSubAgentError, requestSubAgentCompletion, buildSubAgentImageMessage };

@@ -553,6 +553,7 @@ async function initializeMcpClient(activeServerConfigs = {}, cachedToolsMap = {}
         schema: tool?.inputSchema || tool?.schema,
         description: tool?.description,
         isPersistent,
+        sourceServerId: serverId,
         serverConfig: { id: serverId, ...config },
         isBuiltin,
         enabled: tool?.enabled ?? true,
@@ -582,6 +583,7 @@ async function initializeMcpClient(activeServerConfigs = {}, cachedToolsMap = {}
         schema: tool.schema || tool.inputSchema,
         description: tool.description,
         isPersistent,
+        sourceServerId: serverId,
         serverConfig: { id: serverId, ...config },
         isBuiltin,
         enabled: true
@@ -755,8 +757,17 @@ function buildOpenaiFormattedTools() {
 /**
  * 此时如果是非持久化连接，会再次创建临时连接来执行工具
  */
-async function invokeMcpTool(toolName, toolArgs, signal, context = null) {
+function resolveSubAgentTool(toolName) {
+  const info = fullToolInfoMap.get(toolName);
+  return info && info.enabled !== false && info.schema &&
+    !(info.isBuiltin && info.sourceServerId === 'builtin_superagent') ? info : null;
+}
+
+async function invokeMcpTool(toolName, toolArgs, signal, context = null, subAgentBinding = null) {
   const toolInfo = fullToolInfoMap.get(toolName);
+  if (subAgentBinding && resolveSubAgentTool(toolName) !== subAgentBinding) {
+    throw new Error('Tool is no longer available to this Sub-Agent.');
+  }
   const resolvedToolName = toolInfo?.rawName || toolInfo?.originalName || toolInfo?.displayName || toolName;
   const toolTimeoutMs = normalizeMcpTimeoutSeconds(toolInfo?.serverConfig?.timeoutSeconds) * 1000;
 
@@ -873,6 +884,7 @@ module.exports = {
   refreshMemoryTools,
   initializeMcpClient,
   invokeMcpTool,
+  resolveSubAgentTool,
   closeMcpClient,
   connectAndFetchTools,
   connectAndInvokeTool,
