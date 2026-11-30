@@ -51,7 +51,7 @@ async function requestSubAgentCompletion(request, params, log, { progressMs = 15
 }
 
 
-// Headless workers use the already inspected native payload, not nativeImage/Canvas.
+// Validate the inspected tool envelope before sending any bytes to the Canvas or model.
 // Keep attachments structured so provider adapters never receive image bytes as text.
 function buildSubAgentImageMessage(result, toolCallId) {
   const entries = Array.isArray(result?.images) ? result.images : [result]
@@ -71,4 +71,64 @@ function buildSubAgentImageMessage(result, toolCallId) {
   return content.length > 1 ? { role: 'user', content } : null
 }
 
-module.exports = { formatSubAgentError, requestSubAgentCompletion, buildSubAgentImageMessage };
+// Compress once per image, before it becomes part of the worker's accumulated history.
+async function prepareSubAgentImageMessage(result, toolCallId, optimizeImage, signal, log) {
+  const message = buildSubAgentImageMessage(result, toolCallId)
+  if (!message) return null
+  const throwIfAborted = () => {
+    if (signal?.aborted) throw Object.assign(new Error('Sub-Agent image optimization aborted.'), { name: 'AbortError' })
+  }
+  throwIfAborted()
+  if (typeof optimizeImage !== 'function') {
+    log?.('[Image] Canvas is unavailable; retaining validated input images.')
+    return message
+  }
+  let saved = 0
+  let failed = 0
+  let staticPreview = false
+  for (const part of message.content.slice(1)) {
+    throwIfAborted()
+    const { url, detail } = part.image_url
+    const comma = url.indexOf(',')
+    const mimeType = url.slice(5, url.indexOf(';'))
+    try {
+      const input = {
+        __anywhereToolResult: 'image',
+        image: { encodedBytes: url.slice(comma + 1), mimeType, detail }
+      }
+      // Desktop IPC cannot send an AbortSignal into the chat frame. Stop awaiting
+      // immediately, and let the frame clean up the one Canvas operation in flight.
+      let onAbort
+      try {
+        const cancelled = new Promise((_, reject) => {
+          onAbort = () => reject(Object.assign(new Error('Sub-Agent image optimization aborted.'), { name: 'AbortError' }))
+          signal?.addEventListener('abort', onAbort, { once: true })
+        })
+        const optimized = await Promise.race([cancelled, optimizeImage(input, signal)])
+        throwIfAborted()
+        const next = optimized?.dataUrl
+        if (typeof next === 'string' && next.length < url.length &&
+            /^data:image\/(?:jpeg|png);base64,[A-Za-z0-9+/]+={0,2}$/.test(next)) {
+          part.image_url.url = next
+          saved += url.length - next.length
+          if (mimeType === 'image/gif' || mimeType === 'image/webp') staticPreview = true
+        }
+      } finally {
+        signal?.removeEventListener('abort', onAbort)
+      }
+    } catch (error) {
+      throwIfAborted()
+      if (error?.name === 'AbortError') throw error
+      failed++
+    }
+  }
+  if (saved) log?.(`[Image] Canvas optimization saved ${saved} encoded bytes.`)
+  if (failed) log?.(`[Image] Canvas optimization unavailable for ${failed} image(s); used validated originals.`)
+  if (staticPreview) {
+    message.content[0].text += ' Optimized GIF/WebP images are static previews.'
+    log?.('[Image] Optimized GIF/WebP images are static previews.')
+  }
+  return message
+}
+
+module.exports = { formatSubAgentError, requestSubAgentCompletion, buildSubAgentImageMessage, prepareSubAgentImageMessage };

@@ -122,6 +122,25 @@ app
     await win.loadURL(
       'data:text/html,<html><body>Isolated synthetic image codec test</body></html>'
     )
+    assert.match(vue, /optimizeSubAgentImage: prepareViewImagePayload/)
+    const helper = (await import(require('node:url').pathToFileURL(path.join(path.dirname(backendPath), 'subAgentRequest.js')))).prepareSubAgentImageMessage
+    await win.webContents.executeJavaScript(`${source.replaceAll('export async function', 'async function')}
+      window.__AGENT_API__ = { optimizeSubAgentImage: prepareViewImagePayload }; void 0;`)
+    let optimize
+    if (desktop) {
+      const ipc = fs.readFileSync(path.join(root, 'main', 'ipcHandler.js'), 'utf8')
+      const bind = vm.runInNewContext(ipc.slice(ipc.indexOf('function bindSubAgentImageCodec('), ipc.indexOf('function getLiveSignalKey(')) + '\nbindSubAgentImageCodec')
+      optimize = bind({senderFrame: win.webContents.mainFrame, sender: win.webContents}, {}).optimizeSubAgentImage
+    } else {
+      const preload = fs.readFileSync(path.join(path.dirname(backendPath), 'window_preload.js'), 'utf8')
+      assert.match(preload, /optimizeSubAgentImage: window\.__AGENT_API__\?\.optimizeSubAgentImage/)
+      optimize = (result) => win.webContents.executeJavaScript(`(async () => (await window.__AGENT_API__.optimizeSubAgentImage(${JSON.stringify(result)}))?.dataUrl ?? null)()`).then(dataUrl => ({dataUrl}))
+    }
+    const unoptimized = await helper(batch, 'uncoded')
+    const optimized = await helper(batch, 'coded', optimize)
+    assert.equal(optimized.content.length, unoptimized.content.length)
+    assert.ok(JSON.stringify(optimized).length < JSON.stringify(unoptimized).length / 4)
+    assert.match(optimized.content[2].image_url.url, /^data:image\/png;base64,/)
     const report = await win.webContents.executeJavaScript(`(async () => {
     ${source.replaceAll('export async function', 'async function')}
     const getViewImagePayload = prepareViewImagePayload;

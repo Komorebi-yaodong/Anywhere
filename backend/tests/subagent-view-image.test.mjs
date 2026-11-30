@@ -8,7 +8,7 @@ import vm from 'node:vm'
 const desktop = await fs.stat(new URL('../main/core', import.meta.url)).then(() => true, () => false)
 const base = new URL(desktop ? '../main/core/' : '../src/', import.meta.url)
 const read = name => fs.readFile(new URL(name, base), 'utf8')
-const { buildSubAgentImageMessage, formatSubAgentError, requestSubAgentCompletion } = await import(new URL('subAgentRequest.js', base))
+const { buildSubAgentImageMessage, prepareSubAgentImageMessage, formatSubAgentError, requestSubAgentCompletion } = await import(new URL('subAgentRequest.js', base))
 const registry = await read('mcp.js')
 const builtin = await read('mcp_builtin.js')
 const span = (source, start, end) => {
@@ -71,7 +71,7 @@ const toolCalls = () => mode === 'abort'
 const data = { getConfig: async () => ({config: {}}), resolveDefaultAssistantModel: () => 'fixture|vision' }
 let exports
 const context = vm.createContext({
-  ...data, buildSubAgentImageMessage, formatSubAgentError, requestSubAgentCompletion,
+  ...data, prepareSubAgentImageMessage, formatSubAgentError, requestSubAgentCompletion,
   getSessionKey: value => value || 'global',
   getSessionRuntime: key => ({fullToolInfoMap: key === 'fixture-window' ? enabled : new Map()}),
   fullToolInfoMap: enabled,
@@ -105,11 +105,21 @@ const context = vm.createContext({
 })
 exports = vm.runInContext(`${resolve}\n${dispatch}\n;({resolveSubAgentTool, invokeMcpTool})`, context)
 const run = vm.runInContext(`${runner}\n;runSubAgent`, context)
+const compressedUrl = 'data:image/png;base64,YQ=='
+let codecCalls = 0
+const fixtureOptimizer = async (result, signal) => {
+  assert.equal(signal, parent.signal)
+  assert.ok(result.image.encodedBytes)
+  codecCalls++
+  // Keep one original to cover a mixed optimized/unoptimized batch.
+  return { dataUrl: result.image.mimeType === 'image/png' ? compressedUrl : 'data:image/png;base64,' + 'AAAA'.repeat(40) }
+}
 const launch = () => run({ task: 'Inspect fixture images', tools: grants }, {
-  senderId: 'fixture-window', tools: allTools, onUpdate: text => logs.push(text)
+  senderId: 'fixture-window', tools: allTools, onUpdate: text => logs.push(text), optimizeSubAgentImage: fixtureOptimizer
 }, parent.signal)
 for (const protocol of ['chat_completions', 'responses', 'codex', 'claude']) {
   apiType = protocol
+  codecCalls = 0
   calls = []; requests = []; logs = []; parent = new AbortController()
   assert.equal(await launch(), 'Synthetic result.')
   assert.deepEqual(requests[0].tools.map(tool => tool.function.name), ['view_image_alias', 'view_single', 'read_note', 'read_stale', 'list_agents'])
@@ -126,6 +136,10 @@ for (const protocol of ['chat_completions', 'responses', 'codex', 'claude']) {
   const images = next.slice(3 + resultCount)
   assert.deepEqual(images.map(item => item.content.length), [3, 2])
   assert.deepEqual(images[0].content.slice(1).map(item => item.image_url.detail), ['high', 'original'])
+  assert.equal(codecCalls, 3)
+  assert.equal(images[0].content[1].image_url.url, compressedUrl)
+  assert.equal(images[1].content[1].image_url.url, compressedUrl)
+  assert.match(logs.join(''), /Canvas optimization saved/)
   assert.match(images[0].content[2].image_url.url, /^data:image\/webp;base64,/)
   assert.doesNotMatch(JSON.stringify(results) + logs.join(''), /data:image|encodedBytes/)
 }
@@ -134,6 +148,15 @@ await assert.rejects(launch(), {name: 'AbortError'})
 assert.equal(requests.length, 1)
 assert.deepEqual(calls, ['view_image'])
 console.log('PASS Sub-Agent vision: production runner bindings, image batches, tool order, deny/rebind and abort')
+
+const cancelled = new AbortController()
+const pendingCompression = prepareSubAgentImageMessage(first, 'cancel', () => new Promise(() => {}), cancelled.signal)
+cancelled.abort()
+await assert.rejects(pendingCompression, {name: 'AbortError'})
+const fallbackLogs = []
+const fallback = await prepareSubAgentImageMessage(first, 'fallback', () => Promise.reject(new Error('fixture: codec not available')), undefined, line => fallbackLogs.push(line))
+assert.equal(fallback.content[1].image_url.url, `data:image/png;base64,${first.image.encodedBytes}`)
+assert.match(fallbackLogs.join(''), /used validated originals/)
 
 // Exercise the actual provider adapters over loopback; no user keys or real settings.
 const require = createRequire(import.meta.url)
@@ -173,7 +196,7 @@ const server = http.createServer(async (req, res) => {
 try {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   const { port } = server.address()
-  const vision = buildSubAgentImageMessage(batch, 'fixture-call')
+  const vision = await prepareSubAgentImageMessage(batch, 'fixture-call', async ({image}) => ({dataUrl: image.mimeType === 'image/png' ? compressedUrl : null}))
   const fixtureMessages = [
     {role: 'user', content: 'Inspect fixture'},
     {role: 'assistant', content: null, tool_calls: [call('view_image', 'fixture-call'), call('read_file', 'fixture-read')]},
@@ -187,7 +210,7 @@ try {
     if (protocol === 'claude') {
       const content = body.messages.at(-1).content
       assert.deepEqual(content.slice(0, 2).map(item => item.type), ['tool_result', 'tool_result'])
-      assert.deepEqual(content.filter(item => item.type === 'image').map(item => item.source.data), [first.image.encodedBytes, last.image.encodedBytes])
+      assert.deepEqual(content.filter(item => item.type === 'image').map(item => item.source.data), [compressedUrl.split(',')[1], last.image.encodedBytes])
     } else if (protocol === 'chat_completions') {
       assert.deepEqual(body.messages.slice(-3).map(item => item.role), ['tool', 'tool', 'user'])
       assert.deepEqual(body.messages.at(-1).content.slice(1), vision.content.slice(1))

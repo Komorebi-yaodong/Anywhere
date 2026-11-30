@@ -9,7 +9,7 @@ const { exec, spawn } = require('child_process');
 const { handleFilePath, parseFileObject } = require('./file.js');
 
 const { createChatCompletion } = require('./chat.js');
-const { buildSubAgentImageMessage, formatSubAgentError, requestSubAgentCompletion } = require('./subAgentRequest.js');
+const { prepareSubAgentImageMessage, formatSubAgentError, requestSubAgentCompletion } = require('./subAgentRequest.js');
 const { setCurrentTaskDeviceEnabled } = require('./task_devices.js');
 const { fetchWebResource } = require('./webFetch.js');
 const { MEMORY_TOOLS, createMemoryHandlers, memorySummaryDescription } = require('./memory.js');
@@ -2079,7 +2079,7 @@ ${userContext || 'No additional context provided.'}
                     if (signal?.aborted) throw Object.assign(new Error('Sub-Agent execution aborted.'), { name: 'AbortError' });
                     if (result?.__anywhereToolResult === 'image') {
                         const image = binding.isBuiltin && binding.sourceServerId === 'builtin_filesystem' && binding.rawName === 'view_image'
-                            ? buildSubAgentImageMessage(result, toolCall.id) : null;
+                            ? await prepareSubAgentImageMessage(result, toolCall.id, globalContext.optimizeSubAgentImage, signal, log) : null;
                         if (image) {
                             imageMessages.push(image);
                             toolResult = `${result.display?.text || 'Image loaded for visual inspection.'}\n${image.content.length - 1} image(s) attached to the next model request.`;

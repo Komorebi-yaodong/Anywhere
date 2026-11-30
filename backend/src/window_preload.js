@@ -390,7 +390,7 @@ window.api = {
     },
     invokeMcpTool: async (toolName, toolArgs, signal, context = null) => {
         const { invokeMcpTool } = getMcpModule();
-        const extContext = context ? { ...context, senderId } : { senderId };
+        const extContext = { ...context, senderId, optimizeSubAgentImage: window.__AGENT_API__?.optimizeSubAgentImage };
         return await invokeMcpTool(toolName, toolArgs, signal, extContext);
     },
     saveMcpToolCache,
@@ -585,7 +585,7 @@ window.api = {
                 'sub_agent',
                 result.subAgentArgs,
                 signal,
-                globalContext
+                { ...globalContext, optimizeSubAgentImage: window.__AGENT_API__?.optimizeSubAgentImage }
             );
         }
 
